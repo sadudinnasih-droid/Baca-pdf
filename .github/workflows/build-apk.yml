@@ -1,0 +1,248 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Siapkan folder www dan resources
+        run: |
+          mkdir -p www resources
+          cp index.html www/index.html
+          cp icon.png resources/icon.png
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Tambah platform Android
+        run: npx cap add android
+
+      - name: Generate ikon & splash
+        run: npx @capacitor/assets generate --android
+
+      - name: Sinkronkan web ke Android
+        run: npx cap sync android
+
+      - name: Tambah izin INTERNET
+        run: |
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          sed -i 's#<manifest xmlns:android="http://schemas.android.com/apk/res/android">#&\n    <uses-permission android:name="android.permission.INTERNET" />#' $MANIFEST
+
+      - name: Aktifkan Fullscreen Android (Immersive)
+        run: |
+          set -e
+          MAIN_JAVA=$(find android/app/src/main/java -name "MainActivity.java" | head -n 1)
+          if [ -z "$MAIN_JAVA" ]; then
+            echo "Error: MainActivity.java tidak ditemukan di android/app/src/main/java"
+            exit 1
+          fi
+          PKG_LINE=$(grep -m1 '^package ' "$MAIN_JAVA" || true)
+          if [ -z "$PKG_LINE" ]; then
+            echo "Error: Baris package tidak ditemukan di $MAIN_JAVA"
+            exit 1
+          fi
+          echo "Mempatch $MAIN_JAVA ($PKG_LINE)"
+
+          {
+            printf '%s\n\n' "$PKG_LINE"
+            cat <<'JAVA_EOF'
+          import android.graphics.Color;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.webkit.WebView;
+          import androidx.core.graphics.Insets;
+          import androidx.core.view.ViewCompat;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+          import java.util.Locale;
+
+          public class MainActivity extends BridgeActivity {
+
+              private float cutoutTopPx = 0f;
+              private float cutoutBottomPx = 0f;
+              private float cutoutLeftPx = 0f;
+              private float cutoutRightPx = 0f;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  applyImmersiveFullscreen();
+                  setupWindowInsetsListener();
+              }
+
+              @Override
+              public void onResume() {
+                  super.onResume();
+                  applyImmersiveFullscreen();
+                  scheduleCutoutPush();
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) {
+                      applyImmersiveFullscreen();
+                      scheduleCutoutPush();
+                  }
+              }
+
+              @SuppressWarnings("deprecation")
+              private void applyImmersiveFullscreen() {
+                  WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                      WindowManager.LayoutParams lp = getWindow().getAttributes();
+                      lp.layoutInDisplayCutoutMode =
+                          Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                              ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                              : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                      getWindow().setAttributes(lp);
+                  }
+
+                  getWindow().setStatusBarColor(Color.TRANSPARENT);
+                  getWindow().setNavigationBarColor(Color.TRANSPARENT);
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      getWindow().setStatusBarContrastEnforced(false);
+                      getWindow().setNavigationBarContrastEnforced(false);
+                  }
+
+                  WindowInsetsControllerCompat controller =
+                      WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                  if (controller != null) {
+                      controller.setSystemBarsBehavior(
+                          WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                      );
+                      controller.hide(WindowInsetsCompat.Type.systemBars());
+                  }
+              }
+
+              private void setupWindowInsetsListener() {
+                  View content = findViewById(android.R.id.content);
+                  if (content == null) return;
+
+                  ViewCompat.setOnApplyWindowInsetsListener(content, (view, windowInsets) -> {
+                      Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+                      view.setPadding(0, 0, 0, ime.bottom);
+
+                      Insets cutout = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout());
+                      float density = getResources().getDisplayMetrics().density;
+                      if (density > 0f) {
+                          cutoutTopPx = cutout.top / density;
+                          cutoutBottomPx = cutout.bottom / density;
+                          cutoutLeftPx = cutout.left / density;
+                          cutoutRightPx = cutout.right / density;
+                          scheduleCutoutPush();
+                      }
+                      return windowInsets;
+                  });
+
+                  ViewCompat.requestApplyInsets(content);
+              }
+
+              private void scheduleCutoutPush() {
+                  if (getBridge() == null) return;
+                  final WebView webView = getBridge().getWebView();
+                  if (webView == null) return;
+
+                  webView.post(this::pushCutoutInsetsToWebView);
+                  webView.postDelayed(this::pushCutoutInsetsToWebView, 400);
+                  webView.postDelayed(this::pushCutoutInsetsToWebView, 1200);
+                  webView.postDelayed(this::pushCutoutInsetsToWebView, 2500);
+              }
+
+              private void pushCutoutInsetsToWebView() {
+                  if (isFinishing() || isDestroyed() || getBridge() == null) return;
+                  final WebView webView = getBridge().getWebView();
+                  if (webView == null) return;
+
+                  final String js = String.format(
+                      Locale.US,
+                      "if(document.documentElement){" +
+                          "var s=document.documentElement.style;" +
+                          "s.setProperty('--native-cutout-top','%.2fpx');" +
+                          "s.setProperty('--native-cutout-bottom','%.2fpx');" +
+                          "s.setProperty('--native-cutout-left','%.2fpx');" +
+                          "s.setProperty('--native-cutout-right','%.2fpx');" +
+                      "}",
+                      cutoutTopPx, cutoutBottomPx, cutoutLeftPx, cutoutRightPx
+                  );
+                  webView.evaluateJavascript(js, null);
+              }
+          }
+          JAVA_EOF
+          } > "$MAIN_JAVA"
+
+          python3 - <<'PY_EOF'
+          import glob
+          import xml.etree.ElementTree as ET
+
+          targets = ("AppTheme.NoActionBar", "AppTheme.NoActionBarLaunch")
+          items_to_set = {
+              "android:windowFullscreen": "true",
+              "android:statusBarColor": "@android:color/transparent",
+              "android:navigationBarColor": "@android:color/transparent",
+          }
+
+          files = sorted(glob.glob("android/app/src/main/res/values*/styles.xml"))
+          if not files:
+              raise SystemExit("Error: styles.xml tidak ditemukan")
+
+          for path in files:
+              tree = ET.parse(path)
+              root = tree.getroot()
+              changed = False
+              for style in root.findall("style"):
+                  if style.get("name") in targets:
+                      existing = {item.get("name"): item for item in style.findall("item")}
+                      for k, v in items_to_set.items():
+                          if k in existing:
+                              if existing[k].text != v:
+                                  existing[k].text = v
+                                  changed = True
+                          else:
+                              el = ET.SubElement(style, "item", {"name": k})
+                              el.text = v
+                              changed = True
+              if changed:
+                  try:
+                      ET.indent(tree, space="    ")
+                  except AttributeError:
+                      pass
+                  tree.write(path, encoding="utf-8", xml_declaration=True)
+                  print(f"Mempatch {path}")
+          PY_EOF
+
+      - name: Build APK debug
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: BacaPDF-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
