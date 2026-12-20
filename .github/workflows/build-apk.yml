@@ -46,7 +46,7 @@ jobs:
           MANIFEST=android/app/src/main/AndroidManifest.xml
           sed -i 's#<manifest xmlns:android="http://schemas.android.com/apk/res/android">#&\n    <uses-permission android:name="android.permission.INTERNET" />#' $MANIFEST
 
-      - name: Aktifkan Fullscreen Android (Immersive)
+      - name: Aktifkan Fullscreen Toggle Android (Default Normal)
         run: |
           set -e
           MAIN_JAVA=$(find android/app/src/main/java -name "MainActivity.java" | head -n 1)
@@ -64,6 +64,7 @@ jobs:
           {
             printf '%s\n\n' "$PKG_LINE"
             cat <<'JAVA_EOF'
+          import android.app.Activity;
           import android.graphics.Color;
           import android.os.Build;
           import android.os.Bundle;
@@ -76,40 +77,92 @@ jobs:
           import androidx.core.view.WindowInsetsCompat;
           import androidx.core.view.WindowInsetsControllerCompat;
           import com.getcapacitor.BridgeActivity;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
           import java.util.Locale;
 
           public class MainActivity extends BridgeActivity {
 
-              private float cutoutTopPx = 0f;
-              private float cutoutBottomPx = 0f;
-              private float cutoutLeftPx = 0f;
-              private float cutoutRightPx = 0f;
+              private volatile boolean isImmersiveFullscreen = false;
+              private volatile boolean isLightStatusBar = false;
+              private volatile boolean isLightNavBar = true;
+
+              private float insetTopDp = 0f;
+              private float insetBottomDp = 0f;
+              private float insetLeftDp = 0f;
+              private float insetRightDp = 0f;
+
+              @CapacitorPlugin(name = "SystemBars")
+              public static class SystemBarsPlugin extends Plugin {
+                  @PluginMethod
+                  public void setFullscreen(PluginCall call) {
+                      final boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
+                      Activity activity = getActivity();
+                      if (activity instanceof MainActivity) {
+                          ((MainActivity) activity).setImmersiveFullscreenFromJs(enabled);
+                      }
+                      call.resolve();
+                  }
+
+                  @PluginMethod
+                  public void setBarTheme(PluginCall call) {
+                      final boolean lightStatus = Boolean.TRUE.equals(call.getBoolean("lightStatus", false));
+                      final boolean lightNav = Boolean.TRUE.equals(call.getBoolean("lightNav", true));
+                      Activity activity = getActivity();
+                      if (activity instanceof MainActivity) {
+                          ((MainActivity) activity).setBarThemeFromJs(lightStatus, lightNav);
+                      }
+                      call.resolve();
+                  }
+              }
 
               @Override
-              protected void onCreate(Bundle savedInstanceState) {
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(SystemBarsPlugin.class);
                   super.onCreate(savedInstanceState);
-                  applyImmersiveFullscreen();
+                  applySystemBars();
                   setupWindowInsetsListener();
               }
 
               @Override
               public void onResume() {
                   super.onResume();
-                  applyImmersiveFullscreen();
-                  scheduleCutoutPush();
+                  applySystemBars();
+                  scheduleInsetPush();
               }
 
               @Override
               public void onWindowFocusChanged(boolean hasFocus) {
                   super.onWindowFocusChanged(hasFocus);
                   if (hasFocus) {
-                      applyImmersiveFullscreen();
-                      scheduleCutoutPush();
+                      applySystemBars();
+                      scheduleInsetPush();
                   }
               }
 
+              public void setImmersiveFullscreenFromJs(final boolean enabled) {
+                  runOnUiThread(() -> {
+                      isImmersiveFullscreen = enabled;
+                      applySystemBars();
+                      refreshInsetsNow();
+                      scheduleInsetPush();
+                  });
+              }
+
+              public void setBarThemeFromJs(final boolean lightStatus, final boolean lightNav) {
+                  runOnUiThread(() -> {
+                      isLightStatusBar = lightStatus;
+                      isLightNavBar = lightNav;
+                      applySystemBars();
+                      refreshInsetsNow();
+                      scheduleInsetPush();
+                  });
+              }
+
               @SuppressWarnings("deprecation")
-              private void applyImmersiveFullscreen() {
+              private void applySystemBars() {
                   WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
 
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -129,14 +182,23 @@ jobs:
                       getWindow().setNavigationBarContrastEnforced(false);
                   }
 
+                  View decorView = getWindow().getDecorView();
                   WindowInsetsControllerCompat controller =
-                      WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                      WindowCompat.getInsetsController(getWindow(), decorView);
                   if (controller != null) {
                       controller.setSystemBarsBehavior(
                           WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                       );
-                      controller.hide(WindowInsetsCompat.Type.systemBars());
+                      if (isImmersiveFullscreen) {
+                          controller.hide(WindowInsetsCompat.Type.systemBars());
+                      } else {
+                          controller.show(WindowInsetsCompat.Type.systemBars());
+                      }
+                      controller.setAppearanceLightStatusBars(isLightStatusBar);
+                      controller.setAppearanceLightNavigationBars(isLightNavBar);
                   }
+
+                  ViewCompat.requestApplyInsets(decorView);
               }
 
               private void setupWindowInsetsListener() {
@@ -144,36 +206,59 @@ jobs:
                   if (content == null) return;
 
                   ViewCompat.setOnApplyWindowInsetsListener(content, (view, windowInsets) -> {
-                      Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
-                      view.setPadding(0, 0, 0, ime.bottom);
-
-                      Insets cutout = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout());
-                      float density = getResources().getDisplayMetrics().density;
-                      if (density > 0f) {
-                          cutoutTopPx = cutout.top / density;
-                          cutoutBottomPx = cutout.bottom / density;
-                          cutoutLeftPx = cutout.left / density;
-                          cutoutRightPx = cutout.right / density;
-                          scheduleCutoutPush();
-                      }
+                      updateInsetsFromWindow(view, windowInsets);
                       return windowInsets;
                   });
 
                   ViewCompat.requestApplyInsets(content);
               }
 
-              private void scheduleCutoutPush() {
+              private void refreshInsetsNow() {
+                  View content = findViewById(android.R.id.content);
+                  if (content == null) return;
+                  WindowInsetsCompat current = ViewCompat.getRootWindowInsets(content);
+                  if (current != null) {
+                      updateInsetsFromWindow(content, current);
+                  }
+                  ViewCompat.requestApplyInsets(content);
+              }
+
+              private void updateInsetsFromWindow(View view, WindowInsetsCompat windowInsets) {
+                  Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+                  view.setPadding(0, 0, 0, ime.bottom);
+
+                  Insets bars = windowInsets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars());
+                  Insets cutout = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout());
+                  float density = getResources().getDisplayMetrics().density;
+                  if (density > 0f) {
+                      int topPx = isImmersiveFullscreen ? cutout.top : Math.max(bars.top, cutout.top);
+                      int bottomPx = (ime.bottom > 0 || isImmersiveFullscreen)
+                          ? cutout.bottom
+                          : Math.max(bars.bottom, cutout.bottom);
+                      int leftPx = isImmersiveFullscreen ? cutout.left : Math.max(bars.left, cutout.left);
+                      int rightPx = isImmersiveFullscreen ? cutout.right : Math.max(bars.right, cutout.right);
+
+                      insetTopDp = topPx / density;
+                      insetBottomDp = bottomPx / density;
+                      insetLeftDp = leftPx / density;
+                      insetRightDp = rightPx / density;
+                      pushInsetsToWebView();
+                  }
+              }
+
+              private void scheduleInsetPush() {
                   if (getBridge() == null) return;
                   final WebView webView = getBridge().getWebView();
                   if (webView == null) return;
 
-                  webView.post(this::pushCutoutInsetsToWebView);
-                  webView.postDelayed(this::pushCutoutInsetsToWebView, 400);
-                  webView.postDelayed(this::pushCutoutInsetsToWebView, 1200);
-                  webView.postDelayed(this::pushCutoutInsetsToWebView, 2500);
+                  webView.post(this::pushInsetsToWebView);
+                  webView.postDelayed(this::pushInsetsToWebView, 300);
+                  webView.postDelayed(this::pushInsetsToWebView, 800);
+                  webView.postDelayed(this::pushInsetsToWebView, 1600);
+                  webView.postDelayed(this::pushInsetsToWebView, 2600);
               }
 
-              private void pushCutoutInsetsToWebView() {
+              private void pushInsetsToWebView() {
                   if (isFinishing() || isDestroyed() || getBridge() == null) return;
                   final WebView webView = getBridge().getWebView();
                   if (webView == null) return;
@@ -182,12 +267,12 @@ jobs:
                       Locale.US,
                       "if(document.documentElement){" +
                           "var s=document.documentElement.style;" +
-                          "s.setProperty('--native-cutout-top','%.2fpx');" +
-                          "s.setProperty('--native-cutout-bottom','%.2fpx');" +
-                          "s.setProperty('--native-cutout-left','%.2fpx');" +
-                          "s.setProperty('--native-cutout-right','%.2fpx');" +
+                          "s.setProperty('--native-inset-top','%.2fpx');" +
+                          "s.setProperty('--native-inset-bottom','%.2fpx');" +
+                          "s.setProperty('--native-inset-left','%.2fpx');" +
+                          "s.setProperty('--native-inset-right','%.2fpx');" +
                       "}",
-                      cutoutTopPx, cutoutBottomPx, cutoutLeftPx, cutoutRightPx
+                      insetTopDp, insetBottomDp, insetLeftDp, insetRightDp
                   );
                   webView.evaluateJavascript(js, null);
               }
@@ -201,7 +286,7 @@ jobs:
 
           targets = ("AppTheme.NoActionBar", "AppTheme.NoActionBarLaunch")
           items_to_set = {
-              "android:windowFullscreen": "true",
+              "android:windowFullscreen": "false",
               "android:statusBarColor": "@android:color/transparent",
               "android:navigationBarColor": "@android:color/transparent",
           }
